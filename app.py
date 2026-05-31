@@ -8,6 +8,7 @@ Kiểm tra mô hình 4.x trên AWS Bedrock (search "4."):
 
 import re
 import io
+import time
 import concurrent.futures
 from collections import defaultdict
 
@@ -18,7 +19,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 # ─── Config ───
-BOTO_CFG = Config(connect_timeout=5, read_timeout=15, retries={"max_attempts": 1})
+BOTO_CFG = Config(connect_timeout=8, read_timeout=20, retries={"max_attempts": 2})
 
 BEDROCK_REGIONS = [
     "us-east-1", "us-east-2", "us-west-2",
@@ -27,6 +28,114 @@ BEDROCK_REGIONS = [
     "ap-northeast-1", "ap-northeast-2",
     "sa-east-1", "ca-central-1",
 ]
+
+# Mapping quốc gia → vùng mặc định AWS gần nhất (tất cả ~195 quốc gia)
+COUNTRY_TO_REGION = {
+    # ═══ BẮC MỸ ═══
+    "US": "us-east-1", "CA": "ca-central-1", "MX": "us-east-1",
+    "GT": "us-east-1", "BZ": "us-east-1", "HN": "us-east-1",
+    "SV": "us-east-1", "NI": "us-east-1", "CR": "us-east-1",
+    "PA": "us-east-1",
+    # ═══ CARIBBEAN ═══
+    "CU": "us-east-1", "JM": "us-east-1", "HT": "us-east-1",
+    "DO": "us-east-1", "PR": "us-east-1", "TT": "us-east-1",
+    "BB": "us-east-1", "BS": "us-east-1", "AG": "us-east-1",
+    "DM": "us-east-1", "GD": "us-east-1", "KN": "us-east-1",
+    "LC": "us-east-1", "VC": "us-east-1", "AW": "us-east-1",
+    "CW": "us-east-1", "KY": "us-east-1", "VI": "us-east-1",
+    "BM": "us-east-1", "TC": "us-east-1",
+    # ═══ NAM MỸ ═══
+    "BR": "sa-east-1", "AR": "sa-east-1", "CL": "sa-east-1",
+    "CO": "sa-east-1", "PE": "sa-east-1", "VE": "sa-east-1",
+    "EC": "sa-east-1", "BO": "sa-east-1", "PY": "sa-east-1",
+    "UY": "sa-east-1", "GY": "sa-east-1", "SR": "sa-east-1",
+    "GF": "sa-east-1", "FK": "sa-east-1",
+    # ═══ TÂY ÂU ═══
+    "GB": "eu-west-2", "IE": "eu-west-1", "FR": "eu-west-3",
+    "ES": "eu-west-3", "PT": "eu-west-1", "AD": "eu-west-3",
+    "MC": "eu-west-3", "GI": "eu-west-1", "MT": "eu-central-1",
+    "IS": "eu-west-1", "JE": "eu-west-2", "GG": "eu-west-2",
+    "IM": "eu-west-2",
+    # ═══ TRUNG ÂU ═══
+    "DE": "eu-central-1", "AT": "eu-central-1", "CH": "eu-central-1",
+    "NL": "eu-central-1", "BE": "eu-central-1", "LU": "eu-central-1",
+    "LI": "eu-central-1",
+    # ═══ NAM ÂU ═══
+    "IT": "eu-central-1", "GR": "eu-central-1", "HR": "eu-central-1",
+    "SI": "eu-central-1", "BA": "eu-central-1", "ME": "eu-central-1",
+    "RS": "eu-central-1", "MK": "eu-central-1", "AL": "eu-central-1",
+    "XK": "eu-central-1", "CY": "eu-central-1",
+    # ═══ BẮC ÂU / SCANDINAVIA ═══
+    "SE": "eu-central-1", "NO": "eu-central-1", "FI": "eu-central-1",
+    "DK": "eu-central-1", "GL": "eu-west-1", "FO": "eu-west-1",
+    # ═══ ĐÔNG ÂU ═══
+    "PL": "eu-central-1", "CZ": "eu-central-1", "SK": "eu-central-1",
+    "HU": "eu-central-1", "RO": "eu-central-1", "BG": "eu-central-1",
+    "UA": "eu-central-1", "MD": "eu-central-1", "BY": "eu-central-1",
+    "LT": "eu-central-1", "LV": "eu-central-1", "EE": "eu-central-1",
+    # ═══ NGA / TRUNG Á ═══
+    "RU": "eu-central-1", "KZ": "ap-south-1", "UZ": "ap-south-1",
+    "TM": "ap-south-1", "KG": "ap-south-1", "TJ": "ap-south-1",
+    "GE": "eu-central-1", "AM": "eu-central-1", "AZ": "eu-central-1",
+    # ═══ TRUNG ĐÔNG ═══
+    "AE": "ap-south-1", "SA": "ap-south-1", "QA": "ap-south-1",
+    "KW": "ap-south-1", "BH": "ap-south-1", "OM": "ap-south-1",
+    "YE": "ap-south-1", "IQ": "ap-south-1", "IR": "ap-south-1",
+    "JO": "eu-central-1", "LB": "eu-central-1", "SY": "eu-central-1",
+    "IL": "eu-central-1", "PS": "eu-central-1", "TR": "eu-central-1",
+    # ═══ NAM Á ═══
+    "IN": "ap-south-1", "PK": "ap-south-1", "BD": "ap-south-1",
+    "LK": "ap-south-1", "NP": "ap-south-1", "BT": "ap-south-1",
+    "MV": "ap-south-1", "AF": "ap-south-1", "MM": "ap-southeast-1",
+    # ═══ ĐÔNG NAM Á ═══
+    "SG": "ap-southeast-1", "MY": "ap-southeast-1", "TH": "ap-southeast-1",
+    "VN": "ap-southeast-1", "PH": "ap-southeast-1", "ID": "ap-southeast-1",
+    "KH": "ap-southeast-1", "LA": "ap-southeast-1", "BN": "ap-southeast-1",
+    "TL": "ap-southeast-1",
+    # ═══ ĐÔNG Á ═══
+    "JP": "ap-northeast-1", "KR": "ap-northeast-2", "CN": "ap-northeast-1",
+    "HK": "ap-southeast-1", "MO": "ap-southeast-1", "TW": "ap-northeast-1",
+    "MN": "ap-northeast-1",
+    # ═══ CHÂU ĐẠI DƯƠNG ═══
+    "AU": "ap-southeast-2", "NZ": "ap-southeast-2", "FJ": "ap-southeast-2",
+    "PG": "ap-southeast-2", "WS": "ap-southeast-2", "TO": "ap-southeast-2",
+    "VU": "ap-southeast-2", "SB": "ap-southeast-2", "KI": "ap-southeast-2",
+    "MH": "ap-southeast-2", "FM": "ap-southeast-2", "PW": "ap-southeast-2",
+    "NR": "ap-southeast-2", "TV": "ap-southeast-2", "CK": "ap-southeast-2",
+    "NU": "ap-southeast-2", "NC": "ap-southeast-2", "PF": "ap-southeast-2",
+    "GU": "ap-northeast-1",
+    # ═══ BẮC PHI ═══
+    "EG": "eu-central-1", "LY": "eu-central-1", "TN": "eu-central-1",
+    "DZ": "eu-west-3", "MA": "eu-west-3", "MR": "eu-west-1",
+    "SD": "eu-central-1", "SS": "eu-central-1",
+    # ═══ TÂY PHI ═══
+    "NG": "eu-west-1", "GH": "eu-west-1", "CI": "eu-west-1",
+    "SN": "eu-west-1", "ML": "eu-west-1", "BF": "eu-west-1",
+    "NE": "eu-west-1", "GN": "eu-west-1", "BJ": "eu-west-1",
+    "TG": "eu-west-1", "SL": "eu-west-1", "LR": "eu-west-1",
+    "GM": "eu-west-1", "GW": "eu-west-1", "CV": "eu-west-1",
+    # ═══ ĐÔNG PHI ═══
+    "KE": "eu-west-1", "TZ": "eu-west-1", "UG": "eu-west-1",
+    "ET": "eu-central-1", "SO": "eu-central-1", "RW": "eu-west-1",
+    "BI": "eu-west-1", "ER": "eu-central-1", "DJ": "eu-central-1",
+    "MG": "ap-south-1", "MU": "ap-south-1", "SC": "ap-south-1",
+    "KM": "ap-south-1",
+    # ═══ TRUNG PHI ═══
+    "CD": "eu-west-1", "CM": "eu-west-1", "CF": "eu-west-1",
+    "CG": "eu-west-1", "GA": "eu-west-1", "GQ": "eu-west-1",
+    "TD": "eu-west-1", "AO": "eu-west-1",
+    # ═══ NAM PHI ═══
+    "ZA": "eu-west-1", "NA": "eu-west-1", "BW": "eu-west-1",
+    "ZW": "eu-west-1", "MZ": "eu-west-1", "ZM": "eu-west-1",
+    "MW": "eu-west-1", "LS": "eu-west-1", "SZ": "eu-west-1",
+}
+
+
+def get_default_region(country_code):
+    """Map mã quốc gia → vùng mặc định AWS gần nhất."""
+    if not country_code or country_code == "N/A":
+        return "us-east-1"
+    return COUNTRY_TO_REGION.get(country_code, "us-east-1")
 
 
 # ─── Helpers ───
@@ -40,6 +149,19 @@ def detect_account(ak, sk):
         return "us-east-1", info.get("Account", "N/A")
     except Exception:
         return None, None
+
+
+def get_account_country(ak, sk):
+    """Lấy quốc gia của tài khoản từ contact information."""
+    try:
+        account = boto3.client("account", aws_access_key_id=ak,
+                               aws_secret_access_key=sk, region_name="us-east-1",
+                               config=BOTO_CFG)
+        resp = account.get_contact_information()
+        contact = resp.get("ContactInformation", {})
+        return contact.get("CountryCode", "N/A")
+    except Exception:
+        return "N/A"
 
 
 def format_number(val):
@@ -127,47 +249,102 @@ def parse_quota_name(name):
     return model_name, provider, inf_type, metric
 
 
-def get_bedrock_quotas_4x(ak, sk, region):
-    """
-    Lấy quota Bedrock chứa "4." — CHỈ 1 LẦN paginate cho nhanh.
-    Thử applied trước, nếu không có thì dùng default.
-    """
-    raw_quotas = []
+# ─── Danh sách 17 mô hình 4.x cần kiểm tra ───
+# Mapping: (Model name, Provider, Inference type) → model_id để test
+MODELS_4X = [
+    # Claude Haiku 4.5
+    {"name": "Claude Haiku 4.5",     "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-haiku-4-5-20251001-v1:0"},
+    {"name": "Claude Haiku 4.5",     "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-haiku-4-5-20251001-v1:0"},
+    # Claude Opus 4.1
+    {"name": "Claude Opus 4.1",      "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-opus-4-1"},
+    # Claude Opus 4.5
+    {"name": "Claude Opus 4.5",      "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-opus-4-5"},
+    {"name": "Claude Opus 4.5",      "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-opus-4-5"},
+    # Claude Opus 4.6 V1
+    {"name": "Claude Opus 4.6 V1",   "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-opus-4-6-v1"},
+    {"name": "Claude Opus 4.6 V1",   "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-opus-4-6-v1"},
+    # Claude Opus 4.7
+    {"name": "Claude Opus 4.7",      "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-opus-4-7"},
+    {"name": "Claude Opus 4.7",      "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-opus-4-7"},
+    # Claude Sonnet 4.5 V1
+    {"name": "Claude Sonnet 4.5 V1", "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-sonnet-4-5-v1"},
+    {"name": "Claude Sonnet 4.5 V1", "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-sonnet-4-5-v1"},
+    # Claude Sonnet 4.5 V1 1M
+    {"name": "Claude Sonnet 4.5 V1 1M Context Length", "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-sonnet-4-5-v1-1m"},
+    {"name": "Claude Sonnet 4.5 V1 1M Context Length", "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-sonnet-4-5-v1-1m"},
+    # Claude Sonnet 4.6
+    {"name": "Claude Sonnet 4.6",    "provider": "Anthropic", "inf_type": "Global cross-region", "model_id": "anthropic.claude-sonnet-4-6"},
+    {"name": "Claude Sonnet 4.6",    "provider": "Anthropic", "inf_type": "Geo cross-region",    "model_id": "us.anthropic.claude-sonnet-4-6"},
+    # GLM-4.7
+    {"name": "GLM-4.7",             "provider": "Z.ai",      "inf_type": "On-demand",           "model_id": "zai.glm-4-7"},
+    {"name": "GLM-4.7 Flash",       "provider": "Z.ai",      "inf_type": "On-demand",           "model_id": "zai.glm-4-7-flash"},
+]
 
-    try:
-        sq = boto3.client("service-quotas", aws_access_key_id=ak,
-                          aws_secret_access_key=sk, region_name=region, config=BOTO_CFG)
 
-        def _collect_quotas(method_name):
-            """Duyệt 1 lần paginator, trả về list quotas match."""
-            found = []
-            paginator = sq.get_paginator(method_name)
+def _get_quota_map(ak, sk, region, max_retries=2):
+    """
+    Lấy quota values từ Service Quotas — CÙNG NGUỒN DỮ LIỆU với trang Bedrock Model Quotas console.
+    Trả về dict {(model_name, inf_type): {TPM, RPM}}.
+    """
+    for attempt in range(max_retries):
+        quota_map = {}
+        try:
+            sq = boto3.client("service-quotas", aws_access_key_id=ak,
+                              aws_secret_access_key=sk, region_name=region, config=BOTO_CFG)
+            paginator = sq.get_paginator("list_service_quotas")
             for page in paginator.paginate(ServiceCode="bedrock"):
                 for q in page.get("Quotas", []):
                     qname = q.get("QuotaName", "")
-                    if "per minute" not in qname.lower():
+                    if "per minute" not in qname.lower() or "4." not in qname:
                         continue
-                    if "4." not in qname:
+                    model_name, provider, inf_type, metric = parse_quota_name(qname)
+                    if not model_name or metric not in ("TPM", "RPM"):
                         continue
-                    found.append({
-                        "name": qname,
-                        "value": q.get("Value", 0),
-                        "quota_code": q.get("QuotaCode", ""),
-                    })
-            return found
+                    key = (model_name, inf_type)
+                    if key not in quota_map:
+                        quota_map[key] = {"TPM": "-", "RPM": "-"}
 
-        # Thử applied quotas trước (giá trị thực)
-        try:
-            raw_quotas = _collect_quotas("list_service_quotas")
-        except ClientError:
-            pass
+                    value = q.get("Value", 0)
+                    quota_map[key][metric] = format_number(value)
 
-        # Nếu applied trống → dùng default quotas
-        if not raw_quotas:
-            try:
-                raw_quotas = _collect_quotas("list_aws_default_service_quotas")
-            except ClientError:
-                pass
+            return quota_map
+        except ClientError as e:
+            code = e.response["Error"]["Code"]
+            if code in ("AccessDeniedException", "UnauthorizedAccess"):
+                return {}
+            if attempt < max_retries - 1:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+        except Exception:
+            if attempt < max_retries - 1:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+    return {}
+
+
+def check_models_in_region(ak, sk, region):
+    """
+    Kiểm tra mô hình 4.x trong 1 vùng.
+    Dùng Service Quotas — CÙNG dữ liệu với trang Bedrock console Model Quotas.
+    Hiện đúng giá trị: "-" nếu không có, "0" nếu bằng 0, số thực nếu có.
+    """
+    try:
+        quota_map = _get_quota_map(ak, sk, region)
+
+        rows = []
+        for m in MODELS_4X:
+            key = (m["name"], m["inf_type"])
+            qdata = quota_map.get(key, {})
+
+            rows.append({
+                "Model name": m["name"],
+                "Provider": m["provider"],
+                "Inference type": m["inf_type"],
+                "TPM": qdata.get("TPM", "-"),
+                "RPM": qdata.get("RPM", "-"),
+            })
+
+        return rows, None
 
     except ClientError as e:
         code = e.response["Error"]["Code"]
@@ -176,33 +353,6 @@ def get_bedrock_quotas_4x(ak, sk, region):
         return None, str(e)
     except Exception as e:
         return None, str(e)
-
-    if not raw_quotas:
-        return [], None
-
-    # Gom theo model + provider + inference type → {TPM, RPM}
-    grouped = defaultdict(lambda: {"TPM": "-", "RPM": "-"})
-
-    for rq in raw_quotas:
-        model_name, provider, inf_type, metric = parse_quota_name(rq["name"])
-        if not model_name:
-            continue
-        key = (model_name, provider, inf_type)
-        if metric in ("TPM", "RPM"):
-            grouped[key][metric] = format_number(rq["value"])
-
-    # Chuyển thành list, sắp xếp theo Model name
-    rows = []
-    for (model_name, provider, inf_type), metrics in sorted(grouped.items()):
-        rows.append({
-            "Model name": model_name,
-            "Provider": provider,
-            "Inference type": inf_type,
-            "TPM": metrics["TPM"],
-            "RPM": metrics["RPM"],
-        })
-
-    return rows, None
 
 
 def get_ec2_ondemand_quota(ak, sk, region):
@@ -226,9 +376,9 @@ def get_ec2_ondemand_quota(ak, sk, region):
 # ─── Core check ───
 
 def check_account(ak, sk, progress_callback=None):
-    """Kiểm tra đầy đủ 1 tài khoản — TẤT CẢ chạy song song."""
-    # 1. Xác thực (3 region song song)
-    default_region, account_id = detect_account(ak, sk)
+    """Kiểm tra đầy đủ 1 tài khoản — giới hạn 3 vùng đồng thời để tránh throttle."""
+    # 1. Xác thực
+    _, account_id = detect_account(ak, sk)
     if account_id is None:
         return {
             "status": "error",
@@ -236,45 +386,45 @@ def check_account(ak, sk, progress_callback=None):
             "account_id": None,
         }
 
-    # 2. EC2 + 14 vùng Bedrock — TẤT CẢ chạy ĐỒNG THỜI (15 luồng)
+    # 2. Lấy quốc gia → xác định vùng mặc định
+    country = get_account_country(ak, sk)
+    default_region = get_default_region(country)
+
+    # 3. EC2 quota (1 call riêng)
+    ec2_val, ec2_type = get_ec2_ondemand_quota(ak, sk, default_region)
+
+    # 4. Quét Bedrock — 7 vùng đồng thời (Service Quotas API nhẹ, không bị throttle)
     all_regions_data = {}
-    ec2_val, ec2_type = "Lỗi", "—"
     total = len(BEDROCK_REGIONS)
     done = 0
 
-    def _scan_region(r):
-        quotas, error = get_bedrock_quotas_4x(ak, sk, r)
-        return ("region", r, quotas, error)
-
-    def _scan_ec2():
-        val, typ = get_ec2_ondemand_quota(ak, sk, default_region)
-        return ("ec2", val, typ)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as pool:
-        # Submit tất cả 15 tasks cùng lúc
-        futures = []
-        futures.append(pool.submit(_scan_ec2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        futures = {}
         for r in BEDROCK_REGIONS:
-            futures.append(pool.submit(_scan_region, r))
+            f = pool.submit(check_models_in_region, ak, sk, r)
+            futures[f] = r
 
-        for f in concurrent.futures.as_completed(futures):
-            result = f.result()
-            if result[0] == "ec2":
-                ec2_val, ec2_type = result[1], result[2]
-            else:
-                _, region, quotas, error = result
-                all_regions_data[region] = {"quotas": quotas, "error": error}
+        try:
+            for f in concurrent.futures.as_completed(futures, timeout=120):
+                region = futures[f]
+                try:
+                    rows, error = f.result(timeout=60)
+                    all_regions_data[region] = {"quotas": rows, "error": error}
+                except Exception as e:
+                    all_regions_data[region] = {"quotas": None, "error": str(e)}
                 done += 1
                 if progress_callback:
                     progress_callback(done, total, region)
+        except concurrent.futures.TimeoutError:
+            pass
 
     # 3. Xác định mô hình hoạt động theo vùng
     active_regions = {}
     for region in BEDROCK_REGIONS:
         data = all_regions_data.get(region, {})
-        quotas = data.get("quotas")
-        if quotas:
-            active_models = [q for q in quotas if is_model_active(q["TPM"], q["RPM"])]
+        rows = data.get("quotas")
+        if rows:
+            active_models = [r for r in rows if is_model_active(r["TPM"], r["RPM"])]
             if active_models:
                 active_regions[region] = active_models
 
@@ -282,6 +432,7 @@ def check_account(ak, sk, progress_callback=None):
         "status": "ok",
         "account_id": account_id,
         "default_region": default_region,
+        "country": country,
         "ec2_val": ec2_val,
         "ec2_type": ec2_type,
         "active_regions": active_regions,
@@ -301,21 +452,20 @@ def display_result(result, key_prefix=""):
     active_regions = result["active_regions"]
     all_regions_data = result["all_regions_data"]
 
-    # EC2
-    st.markdown("#### 📦 EC2 On-Demand Standard Instances")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Instance Family", "A, C, D, H, I, M, R, T, Z")
-    c2.metric("Giới hạn (vCPUs)", result["ec2_val"])
-    c3.metric("Loại", result["ec2_type"])
+    # Quốc gia + EC2
+    st.markdown("#### 📦 Thông tin tài khoản")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("🌍 Quốc gia", result.get("country", "N/A"))
+    c2.metric("Instance Family", "A, C, D, H, I, M, R, T, Z")
+    c3.metric("EC2 vCPUs", result["ec2_val"])
+    c4.metric("Loại", result["ec2_type"])
 
     st.divider()
 
     # Bedrock 4.x
     if not active_regions:
-        # ── Không có mô hình nào hoạt động ──
-        st.error("❌ **Không hoạt động** — Không có mô hình 4.x nào có cả TPM và RPM trên tất cả các vùng.")
+        st.error("❌ **Không hoạt động** — Không có mô hình 4.x nào truy cập được trên tất cả các vùng.")
     else:
-        # ── Có mô hình hoạt động → chỉ hiển thị vùng + mô hình hoạt động ──
         total_active = sum(len(models) for models in active_regions.values())
         st.success(
             f"✅ **{total_active} mô hình hoạt động** trên **{len(active_regions)} vùng**"
@@ -334,24 +484,24 @@ def display_result(result, key_prefix=""):
     with st.expander(f"📋 Hiển thị thêm — Tất cả {len(BEDROCK_REGIONS)} vùng", expanded=False):
         for region in BEDROCK_REGIONS:
             data = all_regions_data.get(region, {})
-            quotas = data.get("quotas")
+            rows = data.get("quotas")
             error = data.get("error")
 
             is_default = " ⭐" if region == default_region else ""
-            quota_count = len(quotas) if quotas else 0
+            row_count = len(rows) if rows else 0
 
             if error:
                 st.markdown(f"**🌐 {region}{is_default}** — ⚠️ {error}")
-            elif quota_count > 0:
-                active_count = sum(1 for q in quotas if is_model_active(q["TPM"], q["RPM"]))
+            elif row_count > 0:
+                active_count = sum(1 for r in rows if is_model_active(r["TPM"], r["RPM"]))
                 st.markdown(
                     f"**🌐 {region}{is_default}** — "
-                    f"{quota_count} mô hình ({active_count} hoạt động)"
+                    f"17 mô hình ({active_count} hoạt động)"
                 )
-                df = pd.DataFrame(quotas)
+                df = pd.DataFrame(rows)
                 st.dataframe(df, use_container_width=True, hide_index=True)
             else:
-                st.markdown(f"**🌐 {region}{is_default}** — ⚪ Không có mô hình 4.x")
+                st.markdown(f"**🌐 {region}{is_default}** — ⚪ Không có dữ liệu")
 
 
 # ─── File parsing ───
@@ -364,6 +514,29 @@ def parse_accounts_txt(content):
         if not line or "|" not in line:
             continue
         parts = line.split("|", 1)
+        ak, sk = parts[0].strip(), parts[1].strip()
+        if ak and sk:
+            accounts.append((ak, sk))
+    return accounts
+
+
+def parse_accounts_paste(content):
+    """Parse text dán trực tiếp: hỗ trợ tab, pipe, hoặc space-separated."""
+    accounts = []
+    for line in content.strip().split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        # Ưu tiên: tab → pipe → khoảng trắng (2+ spaces hoặc split thành đúng 2 phần)
+        if "\t" in line:
+            parts = line.split("\t", 1)
+        elif "|" in line:
+            parts = line.split("|", 1)
+        else:
+            # Tách bằng khoảng trắng (hỗ trợ copy từ terminal, text có nhiều spaces)
+            parts = line.split()
+            if len(parts) != 2:
+                continue
         ak, sk = parts[0].strip(), parts[1].strip()
         if ak and sk:
             accounts.append((ak, sk))
@@ -433,6 +606,7 @@ def main():
             if result["status"] == "ok":
                 st.success(
                     f"✅ Tài khoản: **{result['account_id']}** — "
+                    f"Quốc gia: **{result.get('country', 'N/A')}** — "
                     f"Vùng mặc định: **{result['default_region']}**"
                 )
             st.divider()
@@ -443,33 +617,42 @@ def main():
     # ═══════════════════════════════════════════
     with tab2:
         st.markdown("""
-        **📄 Định dạng file hỗ trợ:**
-        | Loại | Định dạng |
-        |------|-----------|
-        | **TXT** | Mỗi dòng: `AccessKey\|SecretKey` |
-        | **Excel** (.xlsx / .xls) | Cột A = Access Key, Cột B = Secret Key |
+        **📋 Hỗ trợ 2 cách nhập:**
+        1. **Dán trực tiếp** — Copy từ Google Sheets hoặc nhập tay (mỗi dòng: `AccessKey  SecretKey` phân tách bằng Tab hoặc `|`)
+        2. **Tải file** — TXT (`AK|SK` mỗi dòng) hoặc Excel (cột A = AK, cột B = SK)
         """)
 
+        paste_input = st.text_area(
+            "📋 Dán danh sách tài khoản (copy từ Google Sheets hoặc nhập tay)",
+            placeholder="AKIA…\t secret_key_1\nAKIA…\t secret_key_2",
+            height=150,
+            key="b_paste",
+        )
+
         uploaded = st.file_uploader(
-            "📂 Tải file danh sách tài khoản",
+            "📂 Hoặc tải file danh sách tài khoản",
             type=["txt", "xlsx", "xls"],
             key="b_file",
         )
 
-        if uploaded and st.button(
+        if st.button(
             "🚀 Kiểm tra tất cả", type="primary", use_container_width=True, key="b_btn"
         ):
-            filename = uploaded.name.lower()
-            file_bytes = uploaded.read()
+            accounts = []
 
-            # Parse file
-            if filename.endswith(".txt"):
-                content = file_bytes.decode("utf-8", errors="ignore")
-                accounts = parse_accounts_txt(content)
-            elif filename.endswith((".xlsx", ".xls")):
-                accounts = parse_accounts_excel(file_bytes, filename)
-            else:
-                accounts = []
+            # 1. Parse từ ô dán trực tiếp
+            if paste_input and paste_input.strip():
+                accounts.extend(parse_accounts_paste(paste_input))
+
+            # 2. Parse từ file upload
+            if uploaded:
+                filename = uploaded.name.lower()
+                file_bytes = uploaded.read()
+                if filename.endswith(".txt"):
+                    content = file_bytes.decode("utf-8", errors="ignore")
+                    accounts.extend(parse_accounts_txt(content))
+                elif filename.endswith((".xlsx", ".xls")):
+                    accounts.extend(parse_accounts_excel(file_bytes, filename))
 
             if not accounts:
                 st.error("❌ Không tìm thấy tài khoản hợp lệ trong file.")
@@ -477,8 +660,8 @@ def main():
                 st.info(f"📋 Tìm thấy **{len(accounts)} tài khoản** trong file.")
                 st.divider()
 
-                # Xử lý hàng loạt — batch 100 tài khoản song song
-                BATCH_SIZE = 100
+                # Xử lý hàng loạt — batch 5 tài khoản song song (tránh quá tải thread)
+                BATCH_SIZE = 5
                 all_results = [None] * len(accounts)
                 progress = st.progress(0, text="Bắt đầu…")
                 done_count = 0
@@ -496,23 +679,50 @@ def main():
 
                     def _check(item):
                         idx, (a, s) = item
-                        return idx, check_account(a, s)
+                        try:
+                            return idx, check_account(a, s)
+                        except Exception as e:
+                            return idx, {"status": "error", "error": str(e), "account_id": None}
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=BATCH_SIZE) as pool:
                         futures = [
                             pool.submit(_check, (batch_start + i, cred))
                             for i, cred in enumerate(batch)
                         ]
-                        for f in concurrent.futures.as_completed(futures):
-                            idx, result = f.result()
-                            all_results[idx] = result
-                            done_count += 1
+                        try:
+                            for f in concurrent.futures.as_completed(futures, timeout=180):
+                                try:
+                                    idx, result = f.result(timeout=60)
+                                except Exception:
+                                    done_count += 1
+                                    progress.progress(
+                                        done_count / total_accounts,
+                                        text=f"🔄 Hoàn thành {done_count}/{total_accounts} tài khoản…"
+                                    )
+                                    continue
+                                all_results[idx] = result
+                                done_count += 1
+                                progress.progress(
+                                    done_count / total_accounts,
+                                    text=f"🔄 Hoàn thành {done_count}/{total_accounts} tài khoản…"
+                                )
+                        except concurrent.futures.TimeoutError:
+                            # Đếm các TK chưa xong trong batch này
+                            remaining = batch_end - batch_start - (done_count - (total_accounts - len(accounts) + batch_start))
+                            done_count = batch_end  # Đánh dấu cả batch đã xong
                             progress.progress(
                                 done_count / total_accounts,
-                                text=f"🔄 Hoàn thành {done_count}/{total_accounts} tài khoản…"
+                                text=f"⚠️ {batch_label} timeout — bỏ qua TK chưa xong…"
                             )
 
                 progress.progress(1.0, text="✅ Hoàn tất tất cả!")
+
+                # Xử lý kết quả timeout (None → error)
+                all_results = [
+                    r if r is not None
+                    else {"status": "error", "error": "Timeout — quá thời gian chờ", "account_id": None}
+                    for r in all_results
+                ]
 
                 # ── Bảng tổng kết ──
                 st.subheader("📊 Tổng kết")
@@ -522,6 +732,7 @@ def main():
                         summary_rows.append({
                             "#": idx + 1,
                             "Account ID": "Lỗi xác thực",
+                            "Quốc gia": "-",
                             "EC2 vCPUs": "-",
                             "Trạng thái": "❌ Lỗi",
                             "Vùng hoạt động": 0,
@@ -533,6 +744,7 @@ def main():
                         summary_rows.append({
                             "#": idx + 1,
                             "Account ID": r["account_id"],
+                            "Quốc gia": r.get("country", "N/A"),
                             "EC2 vCPUs": r["ec2_val"],
                             "Trạng thái": "✅ Hoạt động" if total_active > 0 else "❌ Không hoạt động",
                             "Vùng hoạt động": len(active),
